@@ -1,0 +1,10 @@
+[package]
+name = "musikator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+symphonia = { version = "0.5", features = ["all"] }
+plotters = "0.3"
+clap = { version = "4.0", features = ["derive"] }
+anyhow = "1.0"
