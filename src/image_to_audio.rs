@@ -6,24 +6,56 @@ use std::path::Path;
 /// Image to audio converter
 pub struct ImageToAudio {
     image_path: String,
+    duration: f32,
 }
 
 impl ImageToAudio {
     /// Create a new ImageToAudio instance
-    pub fn new(image_path: String) -> Self {
-        Self { image_path }
+    pub fn new(image_path: String, duration: f32) -> Self {
+        Self { image_path, duration }
     }
 
-    /// Convert image to audio samples
-    pub fn convert(&self) -> Result<Vec<f32>> {
+    /// Convert image to audio samples and save to file
+    pub fn convert_and_save<P: AsRef<Path>>(&self, output_path: P) -> Result<()> {
         println!("Loading image: {}", self.image_path);
         let img = image::open(&self.image_path)?;
 
         println!("Extracting waveform from circular image...");
         let samples = self.extract_waveform_from_image(&img)?;
-
         println!("Extracted {} samples from image", samples.len());
-        Ok(samples)
+
+        println!("Resampling audio to target duration: {}s", self.duration);
+        let resampled = self.resample(&samples, 44100)?;
+        println!("Resampled to {} samples", resampled.len());
+
+        self.save_to_audio(&resampled, output_path)
+    }
+
+    /// Resample the waveform to match the target duration
+    fn resample(&self, samples: &[f32], sample_rate: u32) -> Result<Vec<f32>> {
+        let target_samples = (self.duration * sample_rate as f32) as usize;
+        if target_samples == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut resampled = Vec::with_capacity(target_samples);
+        let ratio = samples.len() as f32 / target_samples as f32;
+
+        for i in 0..target_samples {
+            let src_index = i as f32 * ratio;
+            let i1 = src_index.floor() as usize;
+            let i2 = (i1 + 1).min(samples.len() - 1);
+            let frac = src_index.fract();
+
+            // Linear interpolation
+            let s1 = samples.get(i1).unwrap_or(&0.0);
+            let s2 = samples.get(i2).unwrap_or(&0.0);
+            let interpolated = s1 + (s2 - s1) * frac;
+
+            resampled.push(interpolated);
+        }
+
+        Ok(resampled)
     }
 
     /// Extract waveform data from circular image
@@ -119,7 +151,6 @@ impl ImageToAudio {
                 }
             }
         }
-
         if min_radius == f32::MAX || max_radius == 0.0 {
             return Err(anyhow::anyhow!("Could not detect waveform in image"));
         }

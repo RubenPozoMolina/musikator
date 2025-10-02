@@ -37,6 +37,10 @@ pub struct Args {
     /// Minimum radius for the circular plot (for audio-to-image conversion)
     #[arg(short = 'r', long, default_value_t = 50.0)]
     pub min_radius: f32,
+
+    /// Sound time in seconds (for image-to-audio conversion)
+    #[arg(short, long, default_value_t = 10.0)]
+    pub duration: f32,
 }
 
 /// Main application
@@ -77,8 +81,7 @@ impl Application {
 
     /// Convert image to audio
     fn convert_image_to_audio(&self) -> Result<()> {
-        let converter = ImageToAudio::new(self.args.input.clone());
-        let samples = converter.convert()?;
+        let converter = ImageToAudio::new(self.args.input.clone(), self.args.duration);
 
         // Determine output path - default to .wav if no extension
         let output_path = if self.args.output.ends_with(".wav") || self.args.output.ends_with(".flac") {
@@ -91,7 +94,7 @@ impl Application {
             format!("{}.wav", self.args.output.trim_end_matches(".flac").trim_end_matches(".wav"))
         };
 
-        converter.save_to_audio(&samples, &output_path)?;
+        converter.convert_and_save(&output_path)?;
 
         Ok(())
     }
