@@ -30,6 +30,20 @@ The following Rust crates are used (automatically handled by Cargo):
 - `plotters` (0.3.7) - Chart and image generation
 - `symphonia` (0.5.4) - Audio decoding
 
+## Usage
+
+### Audio to Image
+
+```bash
+cargo run -- --input <path_to_audio> --output <path_to_image>
+```
+
+### Image to Audio
+
+```bash
+cargo run -- --input <path_to_image> --output <path_to_audio> --duration <seconds>
+```
+
 ## Installation
 
 ### 1. Install Rust
