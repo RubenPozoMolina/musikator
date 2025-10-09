@@ -41,6 +41,14 @@ pub struct Args {
     /// Sound time in seconds (for image-to-audio conversion)
     #[arg(short, long, default_value_t = 10.0)]
     pub duration: f32,
+
+    /// Volume/gain factor (0.0 to 1.0, default 1.0) to soften the sound
+    #[arg(short = 'v', long, default_value_t = 1.0)]
+    pub volume: f32,
+
+    /// Smoothness factor (0.0 to 1.0, default 0.5) - higher values create softer, more melodic sound
+    #[arg(long, default_value_t = 0.5)]
+    pub smoothness: f32,
 }
 
 /// Main application
@@ -81,7 +89,12 @@ impl Application {
 
     /// Convert image to audio
     fn convert_image_to_audio(&self) -> Result<()> {
-        let converter = ImageToAudio::new(self.args.input.clone(), self.args.duration);
+        let converter = ImageToAudio::new(
+            self.args.input.clone(),
+            self.args.duration,
+            self.args.volume,
+            self.args.smoothness
+        );
 
         // Determine output path - default to .wav if no extension
         let output_path = if self.args.output.ends_with(".wav") || self.args.output.ends_with(".flac") {

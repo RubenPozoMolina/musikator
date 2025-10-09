@@ -1,5 +1,6 @@
 use anyhow::Result;
-use image::{DynamicImage, GenericImageView};
+use image::{DynamicImage, GenericImageView, GrayImage};
+use imageproc::edges::canny;
 use std::f32::consts::PI;
 use std::path::Path;
 
@@ -7,12 +8,19 @@ use std::path::Path;
 pub struct ImageToAudio {
     image_path: String,
     duration: f32,
+    volume: f32,
+    smoothness: f32,
 }
 
 impl ImageToAudio {
     /// Create a new ImageToAudio instance
-    pub fn new(image_path: String, duration: f32) -> Self {
-        Self { image_path, duration }
+    pub fn new(image_path: String, duration: f32, volume: f32, smoothness: f32) -> Self {
+        Self {
+            image_path,
+            duration,
+            volume: volume.clamp(0.0, 1.0),
+            smoothness: smoothness.clamp(0.0, 1.0),
+        }
     }
 
     /// Convert image to audio samples and save to file
@@ -28,7 +36,11 @@ impl ImageToAudio {
         let resampled = self.resample(&samples, 44100)?;
         println!("Resampled to {} samples", resampled.len());
 
-        self.save_to_audio(&resampled, output_path)
+        println!("Applying envelope and smoothing for melodic sound...");
+        let smoothed = self.apply_envelope(&resampled);
+        let filtered = self.apply_lowpass_filter(&smoothed, 44100);
+
+        self.save_to_audio(&filtered, output_path)
     }
 
     /// Resample the waveform to match the target duration
@@ -64,28 +76,31 @@ impl ImageToAudio {
         let center_x = width as f32 / 2.0;
         let center_y = height as f32 / 2.0;
 
-        // Determine radius range by scanning the image
-        let (min_radius, max_radius) = self.estimate_radius_range(img, center_x, center_y)?;
+        // Step 1: Detect contours using Canny edge detection
+        println!("Detecting contours in image...");
+        let contour_img = self.detect_contours(img)?;
+
+        // Step 2: Determine radius range by scanning the contour image
+        let (min_radius, max_radius) = self.estimate_radius_range_from_contours(&contour_img, center_x, center_y)?;
 
         if max_radius <= min_radius {
-            return Err(anyhow::anyhow!("Could not detect valid waveform in image"));
+            return Err(anyhow::anyhow!("Could not detect valid contour in image"));
         }
 
         let mid_radius = (min_radius + max_radius) / 2.0;
         let amplitude_range = (max_radius - min_radius) / 2.0;
 
-        println!("Detected radius range: {} to {} (mid: {})", min_radius, max_radius, mid_radius);
+        println!("Detected contour radius range: {} to {} (mid: {})", min_radius, max_radius, mid_radius);
 
-        // Sample the waveform at many angles to capture all detail
-        // Use a high resolution to capture the full waveform
+        // Step 3: Sample the contour at many angles to capture all detail
         let angular_samples = 3600; // 0.1 degree resolution
         let mut samples = Vec::with_capacity(angular_samples);
 
         for i in 0..angular_samples {
             let angle = 2.0 * PI * i as f32 / angular_samples as f32;
 
-            // Trace from center outward to find the waveform line
-            let radius = self.find_waveform_radius(img, center_x, center_y, angle, min_radius, max_radius)?;
+            // Trace from center outward to find the contour
+            let radius = self.find_contour_radius(&contour_img, center_x, center_y, angle, min_radius, max_radius)?;
 
             // Convert radius back to amplitude
             let amplitude = (radius - mid_radius) / amplitude_range;
@@ -96,6 +111,18 @@ impl ImageToAudio {
         let smoothed = self.smooth_samples(&samples, 3);
 
         Ok(smoothed)
+    }
+
+    /// Detect contours in the image using Canny edge detection
+    fn detect_contours(&self, img: &DynamicImage) -> Result<GrayImage> {
+        // Convert to grayscale
+        let gray = img.to_luma8();
+
+        // Apply Canny edge detection
+        // Parameters: low_threshold, high_threshold
+        let edges = canny(&gray, 50.0, 100.0);
+
+        Ok(edges)
     }
 
     /// Apply moving average smoothing to reduce noise
@@ -118,8 +145,66 @@ impl ImageToAudio {
         smoothed
     }
 
-    /// Estimate the min and max radius of the waveform
-    fn estimate_radius_range(&self, img: &DynamicImage, center_x: f32, center_y: f32) -> Result<(f32, f32)> {
+    /// Apply envelope to smooth attack and release, preventing harsh clicks
+    fn apply_envelope(&self, samples: &[f32]) -> Vec<f32> {
+        let len = samples.len();
+        if len == 0 {
+            return Vec::new();
+        }
+
+        let mut enveloped = Vec::with_capacity(len);
+
+        // Attack and release time in samples (50ms each)
+        let attack_samples = (44100.0 * 0.05) as usize;
+        let release_samples = (44100.0 * 0.05) as usize;
+
+        for (i, &sample) in samples.iter().enumerate() {
+            let envelope = if i < attack_samples {
+                // Fade in
+                (i as f32 / attack_samples as f32).min(1.0)
+            } else if i > len - release_samples {
+                // Fade out
+                ((len - i) as f32 / release_samples as f32).min(1.0)
+            } else {
+                1.0
+            };
+
+            enveloped.push(sample * envelope);
+        }
+
+        enveloped
+    }
+
+    /// Apply simple low-pass filter to remove harsh high frequencies
+    fn apply_lowpass_filter(&self, samples: &[f32], sample_rate: u32) -> Vec<f32> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+
+        // Cutoff frequency based on smoothness: higher smoothness = lower cutoff = softer sound
+        // smoothness 0.0 -> 8kHz (minimal filtering)
+        // smoothness 0.5 -> 3kHz (moderate)
+        // smoothness 1.0 -> 500Hz (very soft, almost pure tone)
+        let cutoff_freq = 8000.0 - (self.smoothness * 7500.0);
+
+        let rc = 1.0 / (2.0 * PI * cutoff_freq);
+        let dt = 1.0 / sample_rate as f32;
+        let alpha = dt / (rc + dt);
+
+        let mut filtered = Vec::with_capacity(samples.len());
+        let mut prev = samples[0];
+
+        for &sample in samples {
+            let output = prev + alpha * (sample - prev);
+            filtered.push(output);
+            prev = output;
+        }
+
+        filtered
+    }
+
+    /// Estimate the min and max radius of the contour
+    fn estimate_radius_range_from_contours(&self, contour_img: &GrayImage, center_x: f32, center_y: f32) -> Result<(f32, f32)> {
         let mut min_radius = f32::MAX;
         let mut max_radius = 0.0f32;
 
@@ -128,31 +213,27 @@ impl ImageToAudio {
             let angle = (angle_deg as f32) * PI / 180.0;
 
             // Scan from center outward
-            let max_scan = ((img.width().max(img.height()) as f32) / 2.0) as i32;
+            let max_scan = ((contour_img.width().max(contour_img.height()) as f32) / 2.0) as i32;
             for r in (10..max_scan).step_by(2) {
                 let radius = r as f32;
                 let x = (center_x + radius * angle.cos()).round() as i32;
                 let y = (center_y + radius * angle.sin()).round() as i32;
 
-                if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+                if x < 0 || y < 0 || x >= contour_img.width() as i32 || y >= contour_img.height() as i32 {
                     break;
                 }
 
-                let pixel = img.get_pixel(x as u32, y as u32);
-                let r = pixel[0] as u16;
-                let g = pixel[1] as u16;
-                let b = pixel[2] as u16;
+                let pixel = contour_img.get_pixel(x as u32, y as u32);
 
-                // Look specifically for red pixels (waveform color)
-                // Cast to u16 to avoid overflow when adding
-                if r > 150 && r > g + 50 && r > b + 50 {
+                // Look for edge pixels (white pixels in the edge-detected image)
+                if pixel[0] > 128 {
                     min_radius = min_radius.min(radius);
                     max_radius = max_radius.max(radius);
                 }
             }
         }
         if min_radius == f32::MAX || max_radius == 0.0 {
-            return Err(anyhow::anyhow!("Could not detect waveform in image"));
+            return Err(anyhow::anyhow!("Could not detect contour in image"));
         }
 
         // Add some margin but keep it reasonable
@@ -162,10 +243,10 @@ impl ImageToAudio {
         Ok((min_radius, max_radius))
     }
 
-    /// Find the radius of the waveform at a specific angle
-    fn find_waveform_radius(
+    /// Find the radius of the contour at a specific angle
+    fn find_contour_radius(
         &self,
-        img: &DynamicImage,
+        contour_img: &GrayImage,
         center_x: f32,
         center_y: f32,
         angle: f32,
@@ -185,36 +266,27 @@ impl ImageToAudio {
             let x = (center_x + radius * angle.cos()).round() as i32;
             let y = (center_y + radius * angle.sin()).round() as i32;
 
-            if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+            if x < 0 || y < 0 || x >= contour_img.width() as i32 || y >= contour_img.height() as i32 {
                 radius += step;
                 continue;
             }
 
-            let pixel = img.get_pixel(x as u32, y as u32);
+            let pixel = contour_img.get_pixel(x as u32, y as u32);
 
-            // Calculate intensity for red pixels (waveform color)
-            let r = pixel[0] as f32;
-            let g = pixel[1] as f32;
-            let b = pixel[2] as f32;
+            // Calculate intensity for edge pixels (white pixels in edge-detected image)
+            let edge_intensity = pixel[0] as f32 / 255.0;
 
-            // Look for red pixels specifically (the waveform line)
-            let red_intensity = if r > 150.0 && r > g * 1.5 && r > b * 1.5 {
-                r / 255.0
-            } else {
-                0.0
-            };
-
-            if red_intensity > max_intensity {
-                max_intensity = red_intensity;
+            if edge_intensity > max_intensity {
+                max_intensity = edge_intensity;
                 best_radius = radius;
             }
 
             radius += step;
         }
 
-        // If we found a strong red pixel, use that radius
+        // If we found a strong edge pixel, use that radius
         // Otherwise, use mid_radius as fallback (represents silence/zero amplitude)
-        if max_intensity > 0.1 {
+        if max_intensity > 0.5 {
             Ok(best_radius)
         } else {
             Ok(mid_radius)
@@ -233,7 +305,7 @@ impl ImageToAudio {
         let mut writer = hound::WavWriter::create(output_path.as_ref(), spec)?;
 
         for &sample in samples {
-            let amplitude = (sample * i16::MAX as f32) as i16;
+            let amplitude = (sample * self.volume * i16::MAX as f32) as i16;
             writer.write_sample(amplitude)?;
         }
 
