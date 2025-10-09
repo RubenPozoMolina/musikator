@@ -8,3 +8,6 @@ symphonia = { version = "0.5", features = ["all"] }
 plotters = "0.3"
 clap = { version = "4.0", features = ["derive"] }
 anyhow = "1.0"
+image = "0.25"
+hound = "3.5"
+imageproc = "0.25"
